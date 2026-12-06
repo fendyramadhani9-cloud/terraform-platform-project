@@ -1,0 +1,289 @@
+name: Terraform Platform CI/CD
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "Manual workflow action"
+        required: true
+        default: "apply"
+        type: choice
+        options:
+          - apply
+          - destroy
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: terraform-platform-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Format, Validate, and Plan
+    if: github.event_name != 'workflow_dispatch' || inputs.action == 'apply'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.15.8
+          terraform_wrapper: false
+
+      - name: Check Terraform formatting
+        run: terraform fmt -check -recursive -diff
+
+      - name: Download AWS Emulator
+        run: |
+          curl -fsSLo /tmp/aws-emulator.deb \
+            https://downloads.aws.com/aws-emulator/packages/aws-emulator/LTS/latest/aws-emulator_amd64.deb
+
+      - name: Install AWS Emulator
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y /tmp/aws-emulator.deb
+          rm -f /tmp/aws-emulator.deb
+          aws-emulator -v
+
+      - name: Start AWS Emulator and configure environment
+        run: |
+          nohup aws-emulator --telemetry off > /tmp/aws-emulator.log 2>&1 < /dev/null &
+          for i in $(seq 1 30); do
+            if [ -f "$HOME/.aws/emulator/9297/ca.pem" ] && \
+               curl -fsS --cacert "$HOME/.aws/emulator/9297/ca.pem" https://127.0.0.1:9297/__admin/health; then
+              echo ""
+              break
+            fi
+            sleep 1
+          done
+
+          {
+            echo "AWS_ENDPOINT_URL=https://127.0.0.1:9297"
+            echo "AWS_SHARED_CREDENTIALS_FILE=$HOME/.aws/emulator/9297/emulator_credentials"
+            echo "AWS_CONFIG_FILE=$HOME/.aws/emulator/9297/config"
+            echo "AWS_CA_BUNDLE=$HOME/.aws/emulator/9297/ca.pem"
+            echo "AWS_EC2_METADATA_DISABLED=true"
+            echo "AWS_DISABLE_HOST_PREFIX_INJECTION=true"
+            echo "AWS_REGION=us-east-1"
+            echo "AWS_DEFAULT_REGION=us-east-1"
+          } >> "$GITHUB_ENV"
+
+      - name: Verify emulator identity and create state bucket
+        env:
+          AWS_ACCESS_KEY_ID: ""
+          AWS_SECRET_ACCESS_KEY: ""
+          AWS_SESSION_TOKEN: ""
+          AWS_PROFILE: ""
+        run: |
+          unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_PROFILE
+          aws sts get-caller-identity
+          aws s3 mb s3://terraform-platform-state || true
+
+      - name: Terraform Init
+        run: |
+          unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_PROFILE
+          terraform init -no-color -input=false
+
+      - name: Terraform Validate
+        run: |
+          unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_PROFILE
+          terraform validate -no-color
+
+      - name: Terraform Plan
+        id: plan
+        run: |
+          unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_PROFILE
+          set -o pipefail
+          terraform plan -no-color -input=false 2>&1 | tee plan.txt
+
+      - name: Upload Plan Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: terraform-plan
+          path: plan.txt
+          if-no-files-found: ignore
+
+      - name: Comment Plan on Pull Request
+        if: github.event_name == 'pull_request' && (steps.plan.outcome == 'success' || steps.plan.outcome == 'failure')
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            let planText = 'Plan output not available.';
+            if (fs.existsSync('plan.txt')) {
+              planText = fs.readFileSync('plan.txt', 'utf8');
+              if (planText.length > 60000) {
+                planText = planText.slice(0, 60000) + '\n... (truncated)';
+              }
+            }
+            const body = [
+              '### Terraform CI Plan',
+              `* **Format & Validate:** passed before plan`,
+              `* **Plan Outcome:** \`${{ steps.plan.outcome }}\``,
+              '',
+              '<details><summary>Show Plan Output</summary>',
+              '',
+              '```text',
+              planText,
+              '```',
+              '</details>'
+            ].join('\n');
+
+            await github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body
+            });
+
+  apply:
+    name: Apply Infrastructure (Protected)
+    needs: plan
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.action == 'apply')
+    runs-on: ubuntu-latest
+    environment: production
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.15.8
+          terraform_wrapper: false
+
+      - name: Install AWS Emulator
+        run: |
+          curl -fsSLo /tmp/aws-emulator.deb \
+            https://downloads.aws.com/aws-emulator/packages/aws-emulator/LTS/latest/aws-emulator_amd64.deb
+          sudo apt-get update -qq
+          sudo apt-get install -y /tmp/aws-emulator.deb
+          rm -f /tmp/aws-emulator.deb
+
+      - name: Start AWS Emulator and configure environment
+        run: |
+          nohup aws-emulator --telemetry off > /tmp/aws-emulator.log 2>&1 < /dev/null &
+          for i in $(seq 1 30); do
+            if [ -f "$HOME/.aws/emulator/9297/ca.pem" ] && \
+               curl -fsS --cacert "$HOME/.aws/emulator/9297/ca.pem" https://127.0.0.1:9297/__admin/health; then
+              echo ""
+              break
+            fi
+            sleep 1
+          done
+
+          {
+            echo "AWS_ENDPOINT_URL=https://127.0.0.1:9297"
+            echo "AWS_SHARED_CREDENTIALS_FILE=$HOME/.aws/emulator/9297/emulator_credentials"
+            echo "AWS_CONFIG_FILE=$HOME/.aws/emulator/9297/config"
+            echo "AWS_CA_BUNDLE=$HOME/.aws/emulator/9297/ca.pem"
+            echo "AWS_EC2_METADATA_DISABLED=true"
+            echo "AWS_DISABLE_HOST_PREFIX_INJECTION=true"
+            echo "AWS_REGION=us-east-1"
+            echo "AWS_DEFAULT_REGION=us-east-1"
+          } >> "$GITHUB_ENV"
+
+      - name: Initialize, Apply, and Verify Infrastructure
+        run: |
+          unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_PROFILE
+          set -euo pipefail
+
+          echo "=== 1. STS Identity ===" | tee apply-verification.txt
+          aws sts get-caller-identity | tee -a apply-verification.txt
+
+          echo "=== 2. Create S3 State Bucket ===" | tee -a apply-verification.txt
+          aws s3 mb s3://terraform-platform-state || true
+
+          echo "=== 3. Terraform Init & Plan ===" | tee -a apply-verification.txt
+          terraform init -no-color -input=false
+          terraform plan -no-color -input=false -out=tfplan
+
+          echo "=== 4. Terraform Apply ===" | tee -a apply-verification.txt
+          terraform apply -no-color -input=false tfplan | tee -a apply-verification.txt
+
+          echo "=== 5. Terraform Outputs ===" | tee -a apply-verification.txt
+          terraform output | tee -a apply-verification.txt
+
+          echo "=== 6. AWS CLI Verification ===" | tee -a apply-verification.txt
+          aws ec2 describe-vpcs --filters "Name=tag:Project,Values=platform-iac" | tee -a apply-verification.txt
+          aws ec2 describe-instances --filters "Name=tag:Project,Values=platform-iac" | tee -a apply-verification.txt
+          aws s3 ls | tee -a apply-verification.txt
+
+          echo "=== 7. Post-Apply Plan #1 (Expect No Changes) ===" | tee -a apply-verification.txt
+          terraform plan -detailed-exitcode -no-color -input=false | tee -a apply-verification.txt
+
+          echo "=== 8. Post-Apply Plan #2 (Back-to-Back State Lock Check) ===" | tee -a apply-verification.txt
+          terraform plan -detailed-exitcode -no-color -input=false | tee -a apply-verification.txt
+
+      - name: Upload Apply Verification Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: terraform-apply-verification
+          path: apply-verification.txt
+          if-no-files-found: ignore
+
+  destroy:
+    name: Destroy Infrastructure (Manual)
+    if: github.event_name == 'workflow_dispatch' && inputs.action == 'destroy'
+    runs-on: ubuntu-latest
+    environment: production
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.15.8
+          terraform_wrapper: false
+
+      - name: Install AWS Emulator
+        run: |
+          curl -fsSLo /tmp/aws-emulator.deb \
+            https://downloads.aws.com/aws-emulator/packages/aws-emulator/LTS/latest/aws-emulator_amd64.deb
+          sudo apt-get update -qq
+          sudo apt-get install -y /tmp/aws-emulator.deb
+          rm -f /tmp/aws-emulator.deb
+
+      - name: Start AWS Emulator and verify apply + destroy lifecycle
+        run: |
+          nohup aws-emulator --telemetry off > /tmp/aws-emulator.log 2>&1 < /dev/null &
+          for i in $(seq 1 30); do
+            if [ -f "$HOME/.aws/emulator/9297/ca.pem" ] && \
+               curl -fsS --cacert "$HOME/.aws/emulator/9297/ca.pem" https://127.0.0.1:9297/__admin/health; then
+              echo ""
+              break
+            fi
+            sleep 1
+          done
+
+          export AWS_ENDPOINT_URL=https://127.0.0.1:9297
+          export AWS_SHARED_CREDENTIALS_FILE="$HOME/.aws/emulator/9297/emulator_credentials"
+          export AWS_CONFIG_FILE="$HOME/.aws/emulator/9297/config"
+          export AWS_CA_BUNDLE="$HOME/.aws/emulator/9297/ca.pem"
+          export AWS_EC2_METADATA_DISABLED=true
+          export AWS_DISABLE_HOST_PREFIX_INJECTION=true
+          export AWS_REGION=us-east-1
+          export AWS_DEFAULT_REGION=us-east-1
+          unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_PROFILE
+
+          aws s3 mb s3://terraform-platform-state || true
+          terraform init -no-color -input=false
+          terraform apply -no-color -input=false -auto-approve
+          terraform destroy -no-color -input=false -auto-approve
+          aws ec2 describe-vpcs --filters "Name=tag:Project,Values=platform-iac"
+          terraform plan -no-color -input=false

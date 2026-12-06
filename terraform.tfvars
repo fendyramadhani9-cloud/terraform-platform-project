@@ -1,0 +1,12 @@
+project_name = "platform-iac"
+environment    = "lab"
+aws_region                = "us-east-1"
+emulator_endpoint         = "https://127.0.0.1:9297"
+vpc_cidr                  = "10.20.0.0/16"
+public_subnet_cidr        = "10.20.1.0/24"
+availability_zone         = "us-east-1a"
+allowed_cidr              = "10.0.0.0/8"
+ingress_ports             = [22, 80]
+ami_id                    = "ami-0c55b159cbfafe1f0"
+instance_type             = "t3.micro"
+bucket_versioning_enabled = true

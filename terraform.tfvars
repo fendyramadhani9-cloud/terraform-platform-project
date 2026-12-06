@@ -1,5 +1,5 @@
-project_name = "platform-iac"
-environment    = "lab"
+project_name              = "platform-iac"
+environment               = "lab"
 aws_region                = "us-east-1"
 emulator_endpoint         = "https://127.0.0.1:9297"
 vpc_cidr                  = "10.20.0.0/16"
